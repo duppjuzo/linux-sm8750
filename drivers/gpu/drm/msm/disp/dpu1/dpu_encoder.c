@@ -216,6 +216,7 @@ struct dpu_encoder_virt {
 	u32 idle_timeout;
 
 	bool wide_bus_en;
+	bool teardown_keeps_mdss;
 
 	/* DSC configuration */
 	struct drm_dsc_config *dsc;
@@ -1434,6 +1435,31 @@ static void dpu_encoder_handoff_video_slave(struct dpu_encoder_phys *master,
 		DPU_ERROR("shared video CTL handoff did not flush: %x\n", flush);
 }
 
+/*
+ * Whether another display stays active after this encoder is disabled, i.e.
+ * whether MDSS stays powered. CRTCs outside this commit are checked via
+ * dpu_crtc->enabled (which tracks active runtime-PM references rather than
+ * legacy mode configuration) so no foreign atomic state is dereferenced.
+ */
+static bool dpu_encoder_other_crtc_active(struct drm_encoder *drm_enc,
+					  struct drm_atomic_commit *state)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *cstate;
+
+	drm_for_each_crtc(crtc, drm_enc->dev) {
+		cstate = drm_atomic_get_new_crtc_state(state, crtc);
+		if (cstate) {
+			if (cstate->active &&
+			    !(cstate->encoder_mask & drm_encoder_mask(drm_enc)))
+				return true;
+		} else if (READ_ONCE(to_dpu_crtc(crtc)->enabled)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 					struct drm_atomic_commit *state)
 {
@@ -1457,6 +1483,8 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 
 	mutex_lock(&dpu_enc->enc_lock);
 	dpu_enc->enabled = false;
+	dpu_enc->teardown_keeps_mdss =
+		dpu_encoder_other_crtc_active(drm_enc, state);
 
 	trace_dpu_enc_disable(DRMID(drm_enc));
 
@@ -2287,6 +2315,28 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 	DPU_ATRACE_END("encoder_kickoff");
 }
 
+/*
+ * A bonded video encoder (dual-DSI panel) drives both interfaces from one CTL.
+ * When it is the last active display, MDSS power-collapses right after the
+ * teardown and the VBIF AXI halt must be acknowledged first. Flushing the
+ * layer mixers or CTL_FLUSH_MASK_CTL on the stopped, empty shared CTL leaves
+ * the halt unacknowledged (VBIF_AXI_HALT_CTRL1 = 0x30); after the collapse
+ * the first DSI_1 command DMA stalls the NoC and TZ resets the SoC.
+ * The power collapse resets the mixers anyway, so skip those flushes there.
+ *
+ * While another display keeps MDSS powered, the full mixer cleanup is still
+ * required: otherwise CTL_0 keeps LM_0/LM_1 and the previous SSPP bound and
+ * they leak into whichever display inherits them.
+ */
+static bool dpu_encoder_teardown_collapses_mdss(struct dpu_encoder_virt *dpu_enc)
+{
+	return !dpu_enc->teardown_keeps_mdss &&
+	       dpu_enc->cur_master && dpu_enc->cur_slave &&
+	       dpu_enc->cur_master->intf_mode == INTF_MODE_VIDEO &&
+	       dpu_enc->cur_slave->intf_mode == INTF_MODE_VIDEO &&
+	       dpu_enc->cur_master->hw_ctl == dpu_enc->cur_slave->hw_ctl;
+}
+
 static void dpu_encoder_helper_reset_mixers(struct dpu_encoder_phys *phys_enc)
 {
 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
@@ -2319,6 +2369,9 @@ static void dpu_encoder_helper_reset_mixers(struct dpu_encoder_phys *phys_enc)
 			}
 		}
 	}
+
+	if (dpu_encoder_teardown_collapses_mdss(dpu_enc))
+		end = start;
 
 	for (i = start; i < end; i++) {
 		struct dpu_hw_mixer *hw_mixer = dpu_enc->hw_lm[i];
@@ -2456,6 +2509,8 @@ static void dpu_encoder_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 
 	if (mode_3d && phys_enc->hw_pp && phys_enc->hw_pp->merge_3d)
 		intf_cfg.merge_3d = phys_enc->hw_pp->merge_3d->idx;
+
+	intf_cfg.skip_ctl_flush = dpu_encoder_teardown_collapses_mdss(dpu_enc);
 
 	if (ctl->ops.reset_intf_cfg)
 		ctl->ops.reset_intf_cfg(ctl, &intf_cfg);

@@ -57,6 +57,7 @@ struct dpu_hw_intf_cfg {
 	int stream_sel;
 	unsigned int cwb;
 	unsigned int dsc;
+	bool skip_ctl_flush;
 };
 
 /**
