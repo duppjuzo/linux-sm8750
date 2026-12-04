@@ -1190,8 +1190,19 @@ static int dpu_plane_atomic_check(struct drm_plane *plane,
 	if (ret)
 		return ret;
 
-	if (!plane_state->visible)
+	if (!plane_state->visible) {
+		if (dpu_use_virtual_planes) {
+			struct dpu_plane_state *pstate = to_dpu_plane_state(plane_state);
+			int i;
+
+			for (i = 0; i < PIPES_PER_PLANE; i++) {
+				pstate->pipe[i].sspp = NULL;
+				pstate->pipe[i].multirect_index = DPU_SSPP_RECT_SOLO;
+				pstate->pipe[i].multirect_mode = DPU_SSPP_MULTIRECT_NONE;
+			}
+		}
 		return 0;
+	}
 
 	/*
 	 * Force resource reallocation if the format of FB or src/dst have
@@ -1199,6 +1210,7 @@ static int dpu_plane_atomic_check(struct drm_plane *plane,
 	 * plane than the one used previously.
 	 */
 	if (!old_plane_state || !old_plane_state->fb ||
+	    !old_plane_state->visible ||
 	    old_plane_state->src_w != plane_state->src_w ||
 	    old_plane_state->src_h != plane_state->src_h ||
 	    old_plane_state->crtc_w != plane_state->crtc_w ||
