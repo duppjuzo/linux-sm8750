@@ -137,6 +137,7 @@ enum dpu_enc_rc_states {
  * @cur_slave:		As above but for the slave encoder.
  * @hw_pp:		Handle to the pingpong blocks used for the display. No.
  *			pingpong blocks can be different than num_phys_encs.
+ * @hw_lm:		Handle to the layer mixers used for the display.
  * @hw_cwb:		Handle to the CWB muxes used for concurrent writeback
  *			display. Number of CWB muxes can be different than
  *			num_phys_encs.
@@ -185,6 +186,7 @@ struct dpu_encoder_virt {
 	struct dpu_encoder_phys *cur_master;
 	struct dpu_encoder_phys *cur_slave;
 	struct dpu_hw_pingpong *hw_pp[MAX_CHANNELS_PER_ENC];
+	struct dpu_hw_mixer *hw_lm[MAX_CHANNELS_PER_ENC];
 	struct dpu_hw_cwb *hw_cwb[MAX_CWB_PER_ENC];
 	struct dpu_hw_dsc *hw_dsc[MAX_CHANNELS_PER_ENC];
 
@@ -1159,10 +1161,12 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 	struct dpu_kms *dpu_kms;
 	struct dpu_global_state *global_state;
 	struct dpu_hw_blk *hw_pp[MAX_CHANNELS_PER_ENC];
+	struct dpu_hw_blk *hw_lm[MAX_CHANNELS_PER_ENC];
 	struct dpu_hw_blk *hw_ctl[MAX_CHANNELS_PER_ENC];
 	struct dpu_hw_blk *hw_dsc[MAX_CHANNELS_PER_ENC];
 	struct dpu_hw_blk *hw_cwb[MAX_CHANNELS_PER_ENC];
 	int num_ctl, num_pp, num_dsc, num_pp_per_intf;
+	int num_lm = 0;
 	int num_cwb = 0;
 	bool is_cwb_encoder;
 	unsigned int dsc_mask = 0;
@@ -1205,6 +1209,10 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 						       drm_enc->crtc,
 						       DPU_HW_BLK_PINGPONG, hw_pp,
 						       ARRAY_SIZE(hw_pp));
+		num_lm = dpu_rm_get_assigned_resources(&dpu_kms->rm, global_state,
+						       drm_enc->crtc,
+						       DPU_HW_BLK_LM, hw_lm,
+						       ARRAY_SIZE(hw_lm));
 	}
 
 	for (i = 0; i < num_cwb; i++) {
@@ -1217,16 +1225,21 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 	num_ctl = dpu_rm_get_assigned_resources(&dpu_kms->rm, global_state,
 		drm_enc->crtc, DPU_HW_BLK_CTL, hw_ctl, ARRAY_SIZE(hw_ctl));
 
-	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++)
+	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
 		dpu_enc->hw_pp[i] = i < num_pp ? to_dpu_hw_pingpong(hw_pp[i])
 						: NULL;
+		dpu_enc->hw_lm[i] = i < num_lm ? to_dpu_hw_mixer(hw_lm[i])
+						: NULL;
+	}
 
 	num_dsc = dpu_rm_get_assigned_resources(&dpu_kms->rm, global_state,
 						drm_enc->crtc, DPU_HW_BLK_DSC,
 						hw_dsc, ARRAY_SIZE(hw_dsc));
-	for (i = 0; i < num_dsc; i++) {
-		dpu_enc->hw_dsc[i] = to_dpu_hw_dsc(hw_dsc[i]);
-		dsc_mask |= BIT(dpu_enc->hw_dsc[i]->idx - DSC_0);
+	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
+		dpu_enc->hw_dsc[i] = i < num_dsc ? to_dpu_hw_dsc(hw_dsc[i])
+						 : NULL;
+		if (dpu_enc->hw_dsc[i])
+			dsc_mask |= BIT(dpu_enc->hw_dsc[i]->idx - DSC_0);
 	}
 
 	dpu_enc->dsc_mask = dsc_mask;
@@ -2276,42 +2289,62 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 
 static void dpu_encoder_helper_reset_mixers(struct dpu_encoder_phys *phys_enc)
 {
-	int i, num_lm;
-	struct dpu_global_state *global_state;
-	struct dpu_hw_blk *hw_lm[2];
-	struct dpu_hw_mixer *hw_mixer[2];
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
 	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+	unsigned int i, start = 0, end = MAX_CHANNELS_PER_ENC;
 
 	/* reset all mixers for this encoder */
 	if (ctl->ops.clear_all_blendstages)
 		ctl->ops.clear_all_blendstages(ctl);
 
-	global_state = dpu_kms_get_existing_global_state(phys_enc->dpu_kms);
+	/*
+	 * When dual physical encoders use independent CTLs, each CTL owns only
+	 * its own slice of the virtual encoder's cached layer mixers. On a
+	 * shared CTL or solo encoder, reset every cached layer mixer.
+	 */
+	if (dpu_enc->cur_slave && dpu_enc->cur_master &&
+	    dpu_enc->cur_slave->hw_ctl != dpu_enc->cur_master->hw_ctl &&
+	    dpu_enc->num_phys_encs > 1) {
+		unsigned int num_lm = 0, lm_per_intf;
 
-	num_lm = dpu_rm_get_assigned_resources(&phys_enc->dpu_kms->rm, global_state,
-		phys_enc->parent->crtc, DPU_HW_BLK_LM, hw_lm, ARRAY_SIZE(hw_lm));
+		for (i = 0; i < MAX_CHANNELS_PER_ENC; i++)
+			if (dpu_enc->hw_lm[i])
+				num_lm++;
+		lm_per_intf = num_lm / dpu_enc->num_phys_encs;
+		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+			if (dpu_enc->phys_encs[i] == phys_enc) {
+				start = lm_per_intf * i;
+				end = start + lm_per_intf;
+				break;
+			}
+		}
+	}
 
-	for (i = 0; i < num_lm; i++) {
-		hw_mixer[i] = to_dpu_hw_mixer(hw_lm[i]);
+	for (i = start; i < end; i++) {
+		struct dpu_hw_mixer *hw_mixer = dpu_enc->hw_lm[i];
+
+		if (!hw_mixer)
+			continue;
+
 		if (ctl->ops.update_pending_flush_mixer)
-			ctl->ops.update_pending_flush_mixer(ctl, hw_mixer[i]->idx);
+			ctl->ops.update_pending_flush_mixer(ctl, hw_mixer->idx);
 
 		/* clear all blendstages */
 		if (ctl->ops.setup_blendstage)
-			ctl->ops.setup_blendstage(ctl, hw_mixer[i]->idx, NULL);
+			ctl->ops.setup_blendstage(ctl, hw_mixer->idx, NULL);
 
-		if (hw_mixer[i]->ops.clear_all_blendstages)
-			hw_mixer[i]->ops.clear_all_blendstages(hw_mixer[i]);
-
-		if (ctl->ops.set_active_lms)
-			ctl->ops.set_active_lms(ctl, NULL);
-
-		if (ctl->ops.set_active_fetch_pipes)
-			ctl->ops.set_active_fetch_pipes(ctl, NULL);
-
-		if (ctl->ops.set_active_pipes)
-			ctl->ops.set_active_pipes(ctl, NULL);
+		if (hw_mixer->ops.clear_all_blendstages)
+			hw_mixer->ops.clear_all_blendstages(hw_mixer);
 	}
+
+	if (ctl->ops.set_active_lms)
+		ctl->ops.set_active_lms(ctl, NULL);
+
+	if (ctl->ops.set_active_fetch_pipes)
+		ctl->ops.set_active_fetch_pipes(ctl, NULL);
+
+	if (ctl->ops.set_active_pipes)
+		ctl->ops.set_active_pipes(ctl, NULL);
 }
 
 static void dpu_encoder_dsc_pipe_clr(struct dpu_hw_ctl *ctl,
@@ -2353,10 +2386,12 @@ static void dpu_encoder_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 {
 	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
 	struct dpu_hw_intf_cfg intf_cfg = { 0 };
+	enum dpu_3d_blend_mode mode_3d;
 	int i;
 	struct dpu_encoder_virt *dpu_enc;
 
 	dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
+	mode_3d = dpu_encoder_helper_get_3d_blend_mode(phys_enc);
 
 	if (phys_enc->hw_wb) {
 		/* disable the PP block */
@@ -2386,8 +2421,8 @@ static void dpu_encoder_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 	if (dpu_enc->cwb_mask)
 		dpu_encoder_helper_phys_setup_cwb(phys_enc, false);
 
-	/* reset the merge 3D HW block */
-	if (phys_enc->hw_pp && phys_enc->hw_pp->merge_3d) {
+	/* reset the merge 3D HW block only when 3D blend was active */
+	if (mode_3d && phys_enc->hw_pp && phys_enc->hw_pp->merge_3d) {
 		phys_enc->hw_pp->merge_3d->ops.setup_3d_mode(phys_enc->hw_pp->merge_3d,
 				BLEND_3D_NONE);
 		if (ctl->ops.update_pending_flush_merge_3d)
@@ -2410,7 +2445,7 @@ static void dpu_encoder_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 	}
 
 	intf_cfg.stream_sel = 0; /* Don't care value for video mode */
-	intf_cfg.mode_3d = dpu_encoder_helper_get_3d_blend_mode(phys_enc);
+	intf_cfg.mode_3d = mode_3d;
 	intf_cfg.dsc = dpu_encoder_helper_get_dsc(phys_enc);
 	intf_cfg.cwb = dpu_enc->cwb_mask;
 
@@ -2419,7 +2454,7 @@ static void dpu_encoder_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 	if (phys_enc->hw_wb)
 		intf_cfg.wb = phys_enc->hw_wb->idx;
 
-	if (phys_enc->hw_pp && phys_enc->hw_pp->merge_3d)
+	if (mode_3d && phys_enc->hw_pp && phys_enc->hw_pp->merge_3d)
 		intf_cfg.merge_3d = phys_enc->hw_pp->merge_3d->idx;
 
 	if (ctl->ops.reset_intf_cfg)
@@ -2435,6 +2470,8 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
 	struct dpu_encoder_phys *slave = dpu_enc->cur_slave;
 	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+	u32 flush;
+	int ret;
 
 	ctl->ops.reset(ctl);
 	dpu_encoder_helper_reset_mixers(phys_enc);
@@ -2455,6 +2492,13 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 	ctl->ops.trigger_flush(ctl);
 	ctl->ops.trigger_start(ctl);
 	ctl->ops.clear_pending_flush(ctl);
+	if (ctl->ops.get_flush_register) {
+		ret = read_poll_timeout(ctl->ops.get_flush_register, flush,
+					!flush, 10, 40000, false, ctl);
+		if (ret)
+			DPU_ERROR("ctl %d cleanup did not flush: %x\n",
+				  ctl->idx - CTL_0, flush);
+	}
 }
 
 void dpu_encoder_helper_phys_setup_cwb(struct dpu_encoder_phys *phys_enc,

@@ -768,6 +768,8 @@ static void dpu_hw_ctl_reset_intf_cfg_v1(struct dpu_hw_ctl *ctx,
 		cdm_active &= ~cfg->cdm;
 		DPU_REG_WRITE(c, CTL_CDM_ACTIVE, cdm_active);
 	}
+
+	ctx->pending_flush_mask |= CTL_FLUSH_MASK_CTL;
 }
 
 static void dpu_hw_ctl_set_active_fetch_pipes(struct dpu_hw_ctl *ctx,
