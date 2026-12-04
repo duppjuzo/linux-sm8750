@@ -1528,8 +1528,8 @@ static int dpu_crtc_assign_resources(struct drm_crtc *crtc,
 
 		cstate->mixers[i].hw_lm = to_dpu_hw_mixer(hw_lm[i]);
 		cstate->mixers[i].lm_ctl = to_dpu_hw_ctl(hw_ctl[ctl_idx]);
-		if (i < num_dspp)
-			cstate->mixers[i].hw_dspp = to_dpu_hw_dspp(hw_dspp[i]);
+		cstate->mixers[i].hw_dspp = i < num_dspp ?
+					    to_dpu_hw_dspp(hw_dspp[i]) : NULL;
 	}
 
 	cstate->num_mixers = num_lm;
@@ -1549,8 +1549,10 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 {
 	struct drm_encoder *drm_enc;
 	struct drm_crtc *crtc = new_crtc_state->crtc;
+	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
 	bool clone_mode_enabled = drm_crtc_in_clone_mode(old_crtc_state);
 	bool clone_mode_requested = drm_crtc_in_clone_mode(new_crtc_state);
+	bool old_needs_dspp, new_needs_dspp;
 
 	DRM_DEBUG_ATOMIC("%d\n", crtc->base.id);
 
@@ -1563,6 +1565,19 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 	if ((clone_mode_requested && !clone_mode_enabled) ||
 	    (!clone_mode_requested && clone_mode_enabled))
 		new_crtc_state->mode_changed = true;
+
+	/*
+	 * Reallocating RM resources (CTL/LM/PP/DSPP) requires a full modeset so
+	 * the encoder updates its bound hardware blocks. Only force a modeset
+	 * when the CRTC's DSPP reservation requirement actually changes.
+	 */
+	old_needs_dspp = dpu_kms->lutdma || old_crtc_state->ctm || old_crtc_state->gamma_lut;
+	new_needs_dspp = dpu_kms->lutdma || new_crtc_state->ctm || new_crtc_state->gamma_lut;
+	if (old_crtc_state->enable && new_crtc_state->enable &&
+	    old_needs_dspp != new_needs_dspp) {
+		new_crtc_state->mode_changed = true;
+		new_crtc_state->state->allow_modeset = true;
+	}
 
 	return 0;
 }
@@ -1591,9 +1606,11 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		return -EIO;
 
 
-	/* don't reallocate resources if only ACTIVE has beeen changed */
-	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
-	    crtc_state->color_mgmt_changed) {
+	/*
+	 * Only reallocate RM resources on a modeset so encoder hardware block
+	 * bindings stay in sync with the CRTC mixer/CTL assignment.
+	 */
+	if (crtc_state->mode_changed || crtc_state->connectors_changed) {
 		rc = dpu_crtc_assign_resources(crtc, crtc_state);
 		if (rc < 0)
 			return rc;
