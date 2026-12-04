@@ -3,6 +3,8 @@
  */
 
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
+#include <drm/drm_print.h>
 
 #include <drm/drm_managed.h>
 
@@ -192,10 +194,18 @@ static int dpu_hw_get_axi_halt_status(struct dpu_hw_vbif *vbif)
 	u32 status;
 	int ret;
 
+	ktime_t start = ktime_get();
+
 	ret = readl_poll_timeout(c->blk_addr + VBIF_AXI_HALT_CTRL1, status,
 				 status & VBIF_AXI_HALT_ACK,
 				 VBIF_AXI_HALT_POLL_US,
 				 VBIF_AXI_HALT_TIMEOUT_US);
+	if (ret)
+		pr_warn_ratelimited("[drm] dpu vbif: AXI halt not acknowledged: CTRL1=0x%x after %lld us\n",
+				    status, ktime_us_delta(ktime_get(), start));
+	else
+		DRM_DEBUG_DRIVER("vbif AXI halt ack: CTRL1=0x%x after %lld us\n",
+				 status, ktime_us_delta(ktime_get(), start));
 	if (ret && (status & (VBIF_AXI_PORT0_IDLE | VBIF_AXI_PORT1_IDLE)))
 		ret = 0;
 
